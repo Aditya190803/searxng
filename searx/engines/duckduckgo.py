@@ -164,6 +164,7 @@ Terms / phrases that you keep coming across:
    https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Accept-Language
 
 """
+
 # pylint: disable=global-statement
 
 import json
@@ -171,7 +172,6 @@ import re
 import typing as t
 
 import babel
-import lxml.html
 
 from searx import locales
 from searx.enginelib import EngineCache
@@ -185,7 +185,6 @@ from searx.utils import (
     eval_xpath_getindex,
     extr,
     extract_text,
-    gen_useragent,
 )
 
 if t.TYPE_CHECKING:
@@ -203,6 +202,7 @@ about: dict[str, str | bool] = {
 categories: list[str] = ["general", "web"]
 paging: bool = True
 time_range_support: bool = True
+language_support = True
 safesearch: bool = True
 """DDG-lite: user can't select but the results are filtered."""
 
@@ -216,8 +216,6 @@ _CACHE: EngineCache = None  # pyright: ignore[reportAssignmentType]
 """Persistent (SQLite) key/value cache that deletes its values after ``expire``
 seconds."""
 
-_HTTP_User_Agent: str = gen_useragent()
-
 
 def get_cache() -> EngineCache:
     global _CACHE
@@ -228,7 +226,7 @@ def get_cache() -> EngineCache:
 
 def set_vqd(query: str | int, value: str, params: "OnlineParams") -> None:
     cache = get_cache()
-    key = cache.secret_hash(f"{query}//{params['headers']['User-Agent']}")
+    key = cache.secret_hash(f"{query}//{params.get('impersonate')}")
     cache.set(key=key, value=value, expire=3600)
 
 
@@ -236,14 +234,14 @@ def get_vqd(
     query: str,
     params: "OnlineParams",
 ) -> str:
-    """Returns the ``vqd`` value that fits to the *query* (and HTTP User-Agent_
-    header).
+    """Returns the ``vqd`` value that fits to the *query* (and the impersonate
+    mode).
 
     :param query: the query term
     :param params: request parameters
     """
     cache = get_cache()
-    key = cache.secret_hash(f"{query}//{params['headers']['User-Agent']}")
+    key = cache.secret_hash(f"{query}//{params.get('impersonate')}")
     value: str = cache.get(key=key) or ""
     if value:
         logger.debug("get_vqd: re-use cached value: %s", value)
@@ -374,11 +372,8 @@ def request(query: str, params: "OnlineParams") -> None:
     # HTTP headers
     # ============
 
+    params["impersonate"] = "firefox"
     headers = params["headers"]
-
-    # The vqd value is generated from the query and the UA header. To be able to
-    # reuse the vqd value, the UA header must be static.
-    headers["User-Agent"] = _HTTP_User_Agent
 
     headers["Sec-Fetch-Dest"] = "document"
     headers["Sec-Fetch-Mode"] = "navigate"
@@ -468,7 +463,7 @@ def response(resp: "SXNG_Response") -> EngineResults:
     if resp.status_code == 303:
         return res
 
-    doc = lxml.html.fromstring(resp.text)
+    doc = resp.html()
     params = resp.search_params
 
     if is_ddg_captcha(doc):
@@ -491,12 +486,15 @@ def response(resp: "SXNG_Response") -> EngineResults:
 
     # just select "web-result" and ignore results of class "result--ad result--ad--small"
     for div_result in eval_xpath(doc, '//div[@id="links"]/div[contains(@class, "web-result")]'):
+        url = eval_xpath_getindex(div_result, ".//h2/a/@href", 0, default=None)
+        if not url:
+            continue
         _title = eval_xpath(div_result, ".//h2/a")
         _content = eval_xpath_getindex(div_result, './/a[contains(@class, "result__snippet")]', 0, [])
         res.add(
             res.types.MainResult(
                 title=extract_text(_title) or "",
-                url=eval_xpath(div_result, ".//h2/a/@href")[0],
+                url=url,
                 content=extract_text(_content) or "",
             )
         )
@@ -509,12 +507,13 @@ def response(resp: "SXNG_Response") -> EngineResults:
         and "Your user agent:" not in zero_click
         and "URL Decoded:" not in zero_click
     ):
-        res.add(
-            res.types.Answer(
-                answer=zero_click,
-                url=eval_xpath_getindex(doc, '//div[@id="zero_click_abstract"]/a/@href', 0),
+        if zero_click_url := eval_xpath_getindex(doc, '//div[@id="zero_click_abstract"]/a/@href', 0, None):
+            res.add(
+                res.types.Answer(
+                    answer=zero_click,
+                    url=zero_click_url,
+                )
             )
-        )
     return res
 
 
